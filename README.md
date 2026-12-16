@@ -35,11 +35,18 @@ uv run python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_
 
 ```
 env2048/
-  game.py      # 纯 numpy 的 2048 核心逻辑（移动/合并/计分/合法性）
-  gym_env.py   # Gymnasium 环境封装（one-hot 观测、动作掩码）
-play.py        # pygame 可视化 demo（手动键盘游玩）
+  game.py          # 纯 numpy 的 2048 核心逻辑（移动/合并/计分/合法性）
+  gym_env.py       # Gymnasium 环境封装（one-hot 观测、动作掩码）
+  fast_env.py      # GPU 向量化 2048 引擎（16-bit 行查表 + D4 对称）
+nets.py            # Board2048CNN（旧 PPO）与 AfterstateResNet（afterstate 价值网）
+train_afterstate.py # Double Afterstate TD(0) 纯 RL 训练（推荐）
+train.py           # MaskablePPO 训练（基线对照）
+search.py          # Expectimax 搜索（afterstate / heuristic / cnn）
+watch.py           # pygame 实时观战
+play.py            # pygame 手动游玩
 tests/
-  test_game.py # 核心逻辑正确性测试
+  test_game.py     # 核心逻辑测试
+  test_fast_env.py # GPU 引擎与向量化 expectimax 一致性测试
 ```
 
 ## 玩 demo
@@ -68,60 +75,67 @@ python tests/test_game.py
 
 ## 训练
 
-用 **MaskablePPO**（sb3-contrib）。2048 每步常有方向非法，动作掩码让策略只在
-合法动作上分配概率，效率远高于普通 PPO/DQN。环境通过 `action_masks()` 暴露掩码。
+### Double Afterstate TD(0)（推荐，纯 RL）
+
+利用 2048 的 afterstate（移动后、出块前的确定性状态）结构，搭配 16-bit 查表 GPU 向量化环境与 8 重 D4 对称增广，仅用原始合并得分训练 [AfterstateResNet](nets.py)，不引入手工启发式特征或奖励塑形。
 
 ```powershell
-# 开训（默认 200 万步 / 16 并行环境 / GPU）
-uv run python train.py --timesteps 2_000_000 --n-envs 16
+# 开训（1600 万步，RTX 4070 Ti 约 17 分钟）
+uv run python train_afterstate.py --steps 16_000_000 --eval-every 2_000_000
 
-# 看训练曲线（另开一个终端）
+# 看训练曲线
 uv run tensorboard --logdir runs
-# 重点看 game/score_mean、game/max_tile_best
 ```
 
-常用参数：`--timesteps`、`--n-envs`、`--device cuda|cpu`、`--load <模型>`（续训）。
+最优权重存到 `models/afterstate_2048_best.pt`。
+
+### MaskablePPO（旧基线）
+
+```powershell
+uv run python train.py --timesteps 2_000_000 --n-envs 16
+```
+
 模型存到 `models/maskppo_2048.zip`，归一化统计存 `*_vecnorm.pkl`。
 
-## 推理时搜索（expectimax）
+## 推理与搜索（expectimax）
 
-策略网络只做"一步直觉"。[search.py](search.py) 在推理时做 expectimax 前瞻
-（Max 节点选方向 × Chance 节点对随机出块求期望），叶子用评估函数打分，
-显著提升表现。叶子评估批量化（收集整层后一次性向量化/过 GPU）。
+[search.py](search.py) 支持三类评估器（`--eval afterstate|heuristic|cnn`）：
 
 ```powershell
-# 启发式评估（推荐，最强）
-uv run python search.py --eval heuristic --depth 2 --episodes 30
-# 纯策略基线对比
-uv run python search.py --depth 0 --episodes 30
+# AfterstateResNet 纯贪心（无搜索，每步仅 4 次前向）
+uv run python search.py --eval afterstate --depth 0 --episodes 30 --seed 0
+
+# AfterstateResNet + GPU 向量化 1-ply expectimax（推荐）
+uv run python search.py --eval afterstate --depth 1 --episodes 30 --seed 0
+
+# 手工启发式基线对比
+uv run python search.py --eval heuristic --depth 2 --episodes 30 --seed 0
 ```
 
-**评估函数对比（30 局，同 seed）**：
+**同种子对照（30 局，`--seed 0`）**：
 
-| 方案 | 平均分 | ≥2048 | 速度 |
-|------|--------|-------|------|
-| 纯策略网络 | 10399 | 0% | 2.2s/局 |
-| expectimax + CNN value | 11367 | 3.3% | 21s/局 |
-| **expectimax + 启发式** | **18014** | **23.3%** | 16s/局 |
-
-结论：**2048 搜索里评估函数质量 >> 神经网络**。经典启发式（空格/单调性/平滑度/
-最大值）远胜 PPO 的 value head。瓶颈现在在 Python 递归遍历，depth≥3 需要性能优化
-（numba / 限制 chance 分支）。
+| 方案 | 平均分 | 最高分 | >=2048 | >=4096 | 速度 |
+|------|--------|--------|--------|--------|------|
+| 旧 PPO 纯策略（`depth=0`） | 10399 | - | 0% | 0% | 2.2s/局 |
+| 旧 PPO `expectimax + CNN`（`depth=2`，旧版无 Bellman 奖励） | 11367 | - | 3.3% | 0% | 21s/局 |
+| 手工启发式 `expectimax`（`depth=2`） | 18014 | - | 23.3% | 0% | 16s/局 |
+| **AfterstateResNet 纯 RL（`depth=0`，无搜索）** | **24576** | **52708** | **60.0%** | **13.3%** | **7.55s/局** |
+| **AfterstateResNet 纯 RL + `expectimax depth=1`** | **46707** | **75932** | **96.7%** | **46.7%** | **19.42s/局** |
 
 ## 观看 agent 玩
 
 ```powershell
-uv run python watch.py                # 最强：启发式 expectimax depth=2
-uv run python watch.py --depth 0      # 纯策略网络（看训练成果）
+uv run python watch.py                                 # Afterstate RL + depth=1（默认）
+uv run python watch.py --eval afterstate --depth 0     # Afterstate RL 无搜索贪心
+uv run python watch.py --eval heuristic --depth 2      # 手工启发式对照
 ```
 
 空格暂停，R 重开，Esc 退出。复用 demo 的渲染，所见即所玩。
 
 ## 关键设计要点
 
-- **动作掩码**：避免策略浪费样本在非法动作上（最重要）。
-- **观测编码**：one-hot `(16,4,4)` 远好于喂原始数值。
-- **奖励**：单步合并分，用 `VecNormalize(norm_reward)` 归一化以稳定 PPO。
-- **高折扣** `gamma=0.999`：2048 回合很长，需要看到远期收益。
-- **网络**：棋盘专用小 CNN（[nets.py](nets.py)）远胜 MLP（1024→2048 的关键）。
-- **推理搜索**：expectimax + 启发式评估，平均分再翻倍。
+- **Afterstate TD(0)**：把 2048 拆成确定性移动和随机出块，在 afterstate 上用 Double-Q + Polyak 目标网络做精确 Bellman 备份，终局显式置 0。
+- **固定奖励缩放与高折扣**：固定 `reward_scale=1e-3`、`gamma=0.9995`，避免在线归一化导致价值目标漂移。
+- **8 重 D4 对称增广**：棋盘价值对旋转和翻转严格不变，训练采样时施加随机 D4 变换。
+- **多尺度棋盘网络**：[AfterstateResNet](nets.py) 在首层融合 `1x4`（整行）、`4x1`（整列）和 `3x3` 卷积并接 4 个无 BatchNorm 残差块。
+- **GPU 向量化环境与搜索**：[fast_env.py](env2048/fast_env.py) 用 65536 项行查表并行推进 512 路环境（约 2 万步/秒），[search.py](search.py) 批量展开 expectimax 树。

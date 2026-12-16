@@ -11,6 +11,7 @@ from __future__ import annotations
 import gymnasium as gym
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
 
@@ -31,3 +32,55 @@ class Board2048CNN(BaseFeaturesExtractor):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear(self.cnn(x))
+
+
+class _ResBlock(nn.Module):
+    def __init__(self, channels: int):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.relu(self.conv1(x))
+        out = self.conv2(out)
+        return F.relu(x + out)
+
+
+class AfterstateResNet(nn.Module):
+    """Afterstate value network V(s') for 2048.
+
+    Uses full-row (1x4), full-column (4x1), and local (3x3) convolutions in the stem
+    followed by residual blocks without BatchNorm (BatchNorm couples samples and hurts
+    TD value targets). Outputs scalar expected future scaled merge score per board.
+    """
+
+    def __init__(self, num_channels: int = 16, channels: int = 192, num_blocks: int = 4):
+        super().__init__()
+        self.num_channels = num_channels
+        self.channels = channels
+        self.num_blocks = num_blocks
+
+        self.row_conv = nn.Conv2d(num_channels, channels, kernel_size=(1, 4))
+        self.col_conv = nn.Conv2d(num_channels, channels, kernel_size=(4, 1))
+        self.loc_conv = nn.Conv2d(num_channels, channels, kernel_size=3, padding=1)
+
+        self.blocks = nn.Sequential(*(_ResBlock(channels) for _ in range(num_blocks)))
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(channels * 16, 256),
+            nn.ReLU(),
+            nn.Linear(256, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass on one-hot boards of shape (B, 16, 4, 4) -> (B,)."""
+        h = self.loc_conv(x) + self.row_conv(x) + self.col_conv(x)
+        h = F.relu(h)
+        h = self.blocks(h)
+        return self.head(h).squeeze(-1)
+
+    def forward_exp(self, exp_boards: torch.Tensor) -> torch.Tensor:
+        """Forward pass directly on exponent boards of shape (B, 4, 4) -> (B,)."""
+        oh = F.one_hot(exp_boards.to(torch.int64), num_classes=self.num_channels)
+        x = oh.permute(0, 3, 1, 2).to(dtype=torch.float32)
+        return self.forward(x)

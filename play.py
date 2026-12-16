@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -98,17 +99,25 @@ def draw(screen, fonts, board, score, best, over):
     pygame.display.flip()
 
 
+def load_fonts() -> tuple[pygame.font.Font, pygame.font.Font, pygame.font.Font]:
+    """Load UI fonts without hitting pygame 2.6's Windows registry SysFont bug."""
+    sizes = (44, 36, 22)
+    for candidate in (Path(r"C:\Windows\Fonts\arialbd.ttf"), Path(r"C:\Windows\Fonts\arial.ttf")):
+        if candidate.exists():
+            return tuple(pygame.font.Font(str(candidate), s) for s in sizes)
+    try:
+        return tuple(pygame.font.SysFont("arial", s, bold=True) for s in sizes)
+    except TypeError:
+        return tuple(pygame.font.Font(None, s) for s in sizes)
+
+
 def main():
     rng = np.random.default_rng()
     pygame.init()
     pygame.display.set_caption("2048")
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     clock = pygame.time.Clock()
-    fonts = (
-        pygame.font.SysFont("arial", 44, bold=True),
-        pygame.font.SysFont("arial", 36, bold=True),
-        pygame.font.SysFont("arial", 22, bold=True),
-    )
+    fonts = load_fonts()
 
     board = game.new_board(rng)
     score = 0
